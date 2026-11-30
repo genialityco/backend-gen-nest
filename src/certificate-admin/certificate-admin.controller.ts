@@ -24,6 +24,7 @@ import {
   CompleteIdNumberDto,
   EmailRecipientsQueryDto,
   EmailSettingsBodyDto,
+  RegisterAttendeeDto,
   TestEmailUploadDto,
   UpdateAttendeeDataDto,
   UpdateMemberPropertiesDto,
@@ -100,7 +101,9 @@ export class CertificateAdminController {
     @Param('eventId') eventId: string,
     @Body(new ValidationPipe({ transform: true })) body: BulkAttendeesDto,
   ): Promise<ResponseDto<any>> {
-    const result = await this.service.bulkUpsertAttendees(eventId, body.rows);
+    const result = await this.service.bulkUpsertAttendees(eventId, body.rows, {
+      allowPendingRegistration: Boolean(body.allowPendingRegistration),
+    });
     return new ResponseDto('success', 'Carga procesada', result);
   }
 
@@ -194,7 +197,9 @@ export class CertificateAdminController {
     @Body(new ValidationPipe()) body: CertificateEmailUploadDto,
     @UploadedFile() file?: Express.Multer.File,
   ): Promise<ResponseDto<any>> {
-    const result = await this.emailService.sendToAttendee(attendeeId, certificatePdf(file), body.mode ?? 'manual', body.memberId);
+    // Sin PDF cuando la persona tiene varios certificados o debe completar datos
+    const pdf = file ? certificatePdf(file) : null;
+    const result = await this.emailService.sendToAttendee(attendeeId, pdf, body.mode ?? 'manual', body.memberId);
     return new ResponseDto('success', 'Envío de certificado procesado', result);
   }
 
@@ -207,6 +212,32 @@ export class CertificateAdminController {
   ): Promise<ResponseDto<any>> {
     const result = await this.service.completeIdNumber(attendeeId, body.idNumber);
     return new ResponseDto('success', 'Documento registrado', result);
+  }
+
+  // Quien llegó sin cuenta completa su registro de la organización
+  @Put('public/attendees/:attendeeId/registration')
+  async registerAttendee(
+    @Param('attendeeId') attendeeId: string,
+    @Body(new ValidationPipe()) body: RegisterAttendeeDto,
+  ): Promise<ResponseDto<any>> {
+    const result = await this.service.registerAttendee(attendeeId, body);
+    return new ResponseDto('success', 'Registro completado', result);
+  }
+
+  // Todos los certificados de la persona en el evento (uno por trabajo, etc.)
+  @Get('public/render-group/:attendeeId')
+  async renderGroup(@Param('attendeeId') attendeeId: string): Promise<ResponseDto<any>> {
+    const result = await this.service.getRenderGroup(attendeeId);
+    return new ResponseDto('success', 'Certificados', result);
+  }
+
+  @Get('public/render-group/:eventOrCertificateId/:userOrMemberId')
+  async legacyRenderGroup(
+    @Param('eventOrCertificateId') eventOrCertificateId: string,
+    @Param('userOrMemberId') userOrMemberId: string,
+  ): Promise<ResponseDto<any>> {
+    const result = await this.service.getLegacyRenderGroup(eventOrCertificateId, userOrMemberId);
+    return new ResponseDto('success', 'Certificados', result);
   }
 
   @Get('public/organizations/:organizationId/search')

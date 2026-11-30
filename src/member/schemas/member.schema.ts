@@ -2,7 +2,8 @@ import { Schema } from 'mongoose';
 
 export const MemberSchema = new Schema(
   {
-    userId: { type: String, required: true },
+    // Vacío mientras la persona no complete su registro (cargue sin documento)
+    userId: { type: String, required: false },
     organizationId: {
       type: Schema.Types.ObjectId,
       ref: 'Organization',

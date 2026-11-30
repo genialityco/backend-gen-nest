@@ -25,6 +25,7 @@ import {
 } from './certificate-admin.utils';
 import {
   AttendeeRowDto,
+  RegisterAttendeeDto,
   UpdateAttendeeDataDto,
   UpdateMemberPropertiesDto,
 } from './dto/certificate-admin.dto';
@@ -33,6 +34,37 @@ import {
 const isMissingIdNumber = (value: unknown) => {
   const id = normalizeIdNumber(value);
   return !id || PLACEHOLDER_ID_NUMBERS.includes(id.toUpperCase());
+};
+
+// Mismo nombre aunque falten segundos nombres/apellidos o cambien tildes:
+// comparten al menos dos palabras (o una, si alguno tiene una sola)
+const nameTokens = (value: unknown) =>
+  String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z ]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+// Palabras iguales salvo una letra (Chaves/Chavez) o una dentro de otra
+const oneEditApart = (a: string, b: string) => {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  return (
+    a.slice(i + 1) === b.slice(i + 1) || a.slice(i) === b.slice(i + 1) || a.slice(i + 1) === b.slice(i)
+  );
+};
+const sameToken = (a: string, b: string) =>
+  a === b ||
+  (a.length >= 4 && b.length >= 4 && oneEditApart(a, b)) ||
+  (Math.min(a.length, b.length) >= 5 && (a.includes(b) || b.includes(a)));
+const namesCompatible = (a: unknown, b: unknown) => {
+  const ta = nameTokens(a);
+  const tb = nameTokens(b);
+  if (!ta.length || !tb.length) return false;
+  const common = tb.filter((t) => ta.some((x) => sameToken(x, t))).length;
+  return common >= Math.min(2, new Set(ta).size, tb.length);
 };
 
 // Comparación de texto sin mayúsculas ni tildes
@@ -48,6 +80,8 @@ export type RowResult = {
   message?: string;
   warnings: string[];
 };
+
+type BulkOptions = { allowPendingRegistration?: boolean };
 
 type MemberIndex = {
   byId: Map<string, Member>;
@@ -203,7 +237,11 @@ export class CertificateAdminService {
   }
 
   // Carga masiva: por cada fila asegura user (Firebase + Mongo), member y attendee
-  async bulkUpsertAttendees(eventId: string, rows: AttendeeRowDto[]) {
+  async bulkUpsertAttendees(
+    eventId: string,
+    rows: AttendeeRowDto[],
+    options: BulkOptions = {},
+  ) {
     const event = await this.eventModel.findById(this.toObjectId(eventId, 'eventId')).lean<any>().exec();
     if (!event) throw new NotFoundException('No se encontró el evento');
     const organizationId = event.organizationId as Types.ObjectId;
@@ -216,7 +254,7 @@ export class CertificateAdminService {
       const rowNumber = row.row ?? i + 1;
       try {
         results.push(
-          await this.processRow(event._id, organizationId, row, rowNumber, index),
+          await this.processRow(event._id, organizationId, row, rowNumber, index, options),
         );
       } catch (error: any) {
         results.push({
@@ -246,6 +284,7 @@ export class CertificateAdminService {
     row: AttendeeRowDto,
     rowNumber: number,
     index: MemberIndex,
+    options: BulkOptions,
   ): Promise<RowResult> {
     const warnings: string[] = [];
     const email = normalizeEmail(row.email);
@@ -300,14 +339,22 @@ export class CertificateAdminService {
     // 2. Asegurar que exista el user (Firebase + Mongo) y quede ligado al miembro
     const loginEmail = normalizeEmail(member?.properties?.email) || email;
     const loginIdNumber = normalizeIdNumber(member?.properties?.idNumber) || idNumber;
-    const user = await this.ensureUser(member, loginEmail, loginIdNumber);
+    // Con allowPendingRegistration, quien no tiene cuenta ni documento queda sin
+    // user: lo crea al completar el registro desde la landing del correo
+    const user = await this.ensureUser(
+      member,
+      loginEmail,
+      loginIdNumber,
+      Boolean(options.allowPendingRegistration),
+    );
+    if (!user) warnings.push('Pendiente de registro: completará sus datos desde el correo');
 
     if (!member) {
       if (!fullName) {
         throw new BadRequestException('Para crear el miembro se necesita el nombre');
       }
       member = await this.memberModel.create({
-        userId: String(user._id),
+        ...(user ? { userId: String(user._id) } : {}),
         organizationId,
         memberActive: true,
         properties: {
@@ -318,7 +365,7 @@ export class CertificateAdminService {
         },
       });
       memberStatus = 'created';
-    } else if (String(member.userId ?? '') !== String(user._id)) {
+    } else if (user && String(member.userId ?? '') !== String(user._id)) {
       await this.memberModel
         .updateOne({ _id: member._id }, { $set: { userId: String(user._id) } })
         .exec();
@@ -330,9 +377,11 @@ export class CertificateAdminService {
     if (idNumber) index.byId.set(idNumber, member);
     if (email) index.byEmail.set(email, member);
 
-    // 3. Attendee: si ya está inscrito en el evento se omite
+    // 3. Attendee: si ya está inscrito en el evento (con la misma clave de
+    // certificado) se omite
+    const certificateKey = String(row.certificateKey ?? '').trim();
     const existing = await this.attendeeModel
-      .findOne({ eventId, memberId: member._id })
+      .findOne({ eventId, memberId: member._id, certificateKey: certificateKey || null })
       .exec();
     if (existing) {
       return {
@@ -350,8 +399,9 @@ export class CertificateAdminService {
     const { root, properties } = this.splitAttributes(row.attributes);
     const attendee = await this.attendeeModel.create({
       eventId,
-      userId: user._id,
+      ...(user ? { userId: user._id } : {}),
       memberId: member._id,
+      ...(certificateKey ? { certificateKey } : {}),
       attended: true,
       certificateDownloads: 0,
       ...root,
@@ -415,12 +465,14 @@ export class CertificateAdminService {
   }
 
   // Devuelve un user de Mongo válido, con cuenta en Firebase. Si no existe la
-  // cuenta se crea con el correo y el documento como contraseña.
+  // cuenta se crea con el correo y el documento como contraseña. Con
+  // allowPending, si no hay cuenta ni documento válido devuelve null.
   private async ensureUser(
     member: Member | undefined,
     email: string,
     idNumber: string,
-  ): Promise<User> {
+    allowPending = false,
+  ): Promise<User | null> {
     if (member?.userId && Types.ObjectId.isValid(String(member.userId))) {
       const user = await this.userModel.findById(String(member.userId)).exec();
       if (user?.firebaseUid) {
@@ -446,6 +498,7 @@ export class CertificateAdminService {
 
     if (!firebaseUser) {
       if (!isValidPasswordIdNumber(idNumber)) {
+        if (allowPending) return null;
         throw new BadRequestException(
           `El documento "${idNumber}" no sirve como contraseña (mínimo 6 caracteres)`,
         );
@@ -685,6 +738,9 @@ export class CertificateAdminService {
 
     const member = await this.memberModel.findById(attendee.memberId).lean<any>().exec();
     if (!member) throw new NotFoundException('No se encontró el miembro');
+    if (!member.userId && isMissingIdNumber(member.properties?.idNumber)) {
+      throw new BadRequestException('Primero completa tu registro');
+    }
     if (!isMissingIdNumber(member.properties?.idNumber)) {
       throw new BadRequestException('Tu número de identificación ya está registrado');
     }
@@ -697,7 +753,176 @@ export class CertificateAdminService {
     await this.assertNoDuplicateMember(member._id, patch);
     await this.memberModel.updateOne({ _id: member._id }, { $set: patch }).exec();
 
-    return this.getRenderData(attendeeId);
+    return this.getRenderGroup(attendeeId);
+  }
+
+  // Registro desde la landing del correo de quien se cargó sin cuenta ni
+  // documento: crea la cuenta (correo del cargue + documento como contraseña)
+  // y completa el miembro. Si el documento ya es de otro miembro con un nombre
+  // compatible, es la misma persona con otro correo: sus certificados pasan a
+  // ese miembro.
+  async registerAttendee(attendeeId: string, dto: RegisterAttendeeDto) {
+    const attendee = await this.attendeeModel
+      .findById(this.toObjectId(attendeeId, 'attendeeId'))
+      .lean<any>()
+      .exec();
+    if (!attendee?.memberId) throw new NotFoundException('No se encontró el certificado');
+    const member = await this.memberModel.findById(attendee.memberId).lean<any>().exec();
+    if (!member) throw new NotFoundException('No se encontró el miembro');
+    if (member.userId || !isMissingIdNumber(member.properties?.idNumber)) {
+      throw new BadRequestException('Tu registro ya está completo. Recarga la página.');
+    }
+
+    const fullName = String(dto.fullName ?? '').trim().replace(/\s+/g, ' ');
+    const idNumber = normalizeIdNumber(dto.idNumber);
+    const phone = String(dto.phone ?? '').trim();
+    const country = String(dto.country ?? '').trim();
+    const specialty = String(dto.specialty ?? '').trim();
+    if (dto.dataTreatmentConsent !== true) {
+      throw new BadRequestException('Debes autorizar el tratamiento de datos personales');
+    }
+    if (fullName.length < 5) throw new BadRequestException('Escribe tu nombre completo');
+    if (!/^[A-Za-z0-9]{6,20}$/.test(idNumber) || !isValidPasswordIdNumber(idNumber)) {
+      throw new BadRequestException(
+        'Escribe un número de identificación válido (solo números o letras, mínimo 6)',
+      );
+    }
+    if (phone.replace(/\D/g, '').length < 7) throw new BadRequestException('Escribe un teléfono válido');
+    if (!country) throw new BadRequestException('Escribe tu país');
+    if (!specialty) throw new BadRequestException('Selecciona tu especialidad');
+
+    const profile = { fullName, idNumber, phone, country, specialty, dataTreatmentConsent: true };
+
+    // ¿Ya es otro miembro de la organización? Por documento, o por el mismo
+    // correo con cuenta (se registró por su lado en la app, que siempre crea
+    // un miembro nuevo)
+    const pendingEmail = normalizeEmail(member.properties?.email);
+    const owner =
+      (await this.memberModel
+        .findOne({
+          _id: { $ne: member._id },
+          organizationId: member.organizationId,
+          'properties.idNumber': {
+            $in: [idNumber, ...(isNaN(Number(idNumber)) ? [] : [Number(idNumber)])],
+          },
+        })
+        .sort({ createdAt: 1 })
+        .lean<any>()
+        .exec()) ??
+      (pendingEmail
+        ? await this.memberModel
+            .findOne({
+              _id: { $ne: member._id },
+              organizationId: member.organizationId,
+              'properties.email': pendingEmail,
+              userId: { $nin: [null, ''] },
+            })
+            .collation(LOOSE_COLLATION)
+            .sort({ createdAt: 1 })
+            .lean<any>()
+            .exec()
+        : null);
+    if (owner) {
+      if (!namesCompatible(owner.properties?.fullName, fullName)) {
+        throw new BadRequestException(
+          'Ese número de identificación ya está registrado a nombre de otra persona. Revísalo o escríbenos.',
+        );
+      }
+      return this.mergePendingMember(member, owner, attendee, profile);
+    }
+
+    const email = normalizeEmail(member.properties?.email);
+    if (!email) throw new BadRequestException('Tu registro no tiene correo');
+    let firebaseUser = await admin
+      .auth()
+      .getUserByEmail(email)
+      .catch((error) => {
+        if (error?.code === 'auth/user-not-found') return null;
+        throw error;
+      });
+    // Si ya tenía cuenta (de otra plataforma) se conserva su contraseña
+    const accountCreated = !firebaseUser;
+    if (!firebaseUser) {
+      firebaseUser = await admin
+        .auth()
+        .createUser({ email, password: idNumber, displayName: fullName })
+        .catch(async (error) => {
+          // Doble envío del formulario: la otra solicitud ya creó la cuenta
+          if (error?.code === 'auth/email-already-exists') {
+            return admin.auth().getUserByEmail(email);
+          }
+          if (error?.code === 'auth/invalid-email') {
+            throw new BadRequestException('Tu correo no es válido. Escríbenos para corregirlo.');
+          }
+          throw error;
+        });
+    }
+    const user =
+      (await this.userModel.findOne({ firebaseUid: firebaseUser.uid }).exec()) ??
+      (await this.userModel.create({ firebaseUid: firebaseUser.uid }));
+
+    const set: Record<string, any> = { userId: String(user._id) };
+    for (const [key, value] of Object.entries(profile)) set[`properties.${key}`] = value;
+    await this.memberModel.updateOne({ _id: member._id }, { $set: set }).exec();
+    await this.attendeeModel
+      .updateMany({ memberId: member._id }, { $set: { userId: user._id } })
+      .exec();
+
+    return { ...(await this.getRenderGroup(attendeeId)), accountCreated, loginEmail: email };
+  }
+
+  // Pasa los certificados del miembro pendiente al miembro que ya tenía ese
+  // documento, completa sus datos vacíos y borra el pendiente
+  private async mergePendingMember(
+    pending: any,
+    owner: any,
+    attendee: any,
+    profile: Record<string, any>,
+  ) {
+    const ownerProps = owner.properties || {};
+    const set: Record<string, any> = {};
+    for (const [key, value] of Object.entries(profile)) {
+      if (key !== 'idNumber' && isEmpty(ownerProps[key])) set[`properties.${key}`] = value;
+    }
+    if (Object.keys(set).length) {
+      await this.memberModel.updateOne({ _id: owner._id }, { $set: set }).exec();
+    }
+
+    const ownerUserId =
+      owner.userId && Types.ObjectId.isValid(String(owner.userId))
+        ? new Types.ObjectId(String(owner.userId))
+        : undefined;
+    let targetId = attendee._id;
+    const moved = await this.attendeeModel.find({ memberId: pending._id }).lean<any>().exec();
+    for (const item of moved) {
+      const duplicate = await this.attendeeModel
+        .findOne({
+          eventId: item.eventId,
+          memberId: owner._id,
+          certificateKey: item.certificateKey || null,
+        })
+        .lean<any>()
+        .exec();
+      if (duplicate) {
+        await this.attendeeModel.deleteOne({ _id: item._id }).exec();
+        if (String(item._id) === String(attendee._id)) targetId = duplicate._id;
+      } else {
+        await this.attendeeModel
+          .updateOne(
+            { _id: item._id },
+            { $set: { memberId: owner._id, ...(ownerUserId ? { userId: ownerUserId } : {}) } },
+          )
+          .exec();
+      }
+    }
+    await this.memberModel.deleteOne({ _id: pending._id, userId: { $in: [null, ''] } }).exec();
+
+    return {
+      ...(await this.getRenderGroup(String(targetId))),
+      accountCreated: false,
+      loginEmail: maskEmail(ownerProps.email),
+      mergedAttendeeId: String(targetId),
+    };
   }
 
   async publicSearch(organizationId: string, rawQuery: string) {
@@ -800,7 +1025,11 @@ export class CertificateAdminService {
             localField: 'eventId',
             foreignField: 'eventId',
             as: 'certificate',
-            pipeline: [{ $project: { _id: 1 } }],
+            // Solo cuenta si ya tiene diseño (puede existir solo con los campos)
+            pipeline: [
+              { $match: { 'elements.0': { $exists: true } } },
+              { $project: { _id: 1 } },
+            ],
           },
         },
         {
@@ -838,6 +1067,119 @@ export class CertificateAdminService {
     return this.buildRenderData(attendee);
   }
 
+  // Todos los certificados de la persona en el evento del attendee (uno por
+  // trabajo, por ejemplo). El diseño va una sola vez y cada item trae sus valores.
+  async getRenderGroup(attendeeId: string) {
+    const attendee = await this.attendeeModel
+      .findById(this.toObjectId(attendeeId, 'attendeeId'))
+      .lean<any>()
+      .exec();
+    if (!attendee) throw new NotFoundException('No se encontró el asistente');
+
+    const [member, event, certificate, siblings] = await Promise.all([
+      attendee.memberId ? this.memberModel.findById(attendee.memberId).lean<any>().exec() : null,
+      this.eventModel.findById(attendee.eventId, { name: 1, startDate: 1, endDate: 1, organizationId: 1 }).lean<any>().exec(),
+      this.findEventCertificate(attendee.eventId),
+      // Solo se agrupan los certificados con clave (uno por trabajo). En los
+      // eventos sin clave cada enlace sigue mostrando un solo certificado.
+      attendee.memberId && attendee.certificateKey
+        ? this.attendeeModel
+            .find({
+              eventId: attendee.eventId,
+              memberId: attendee.memberId,
+              certificateKey: { $nin: [null, ''] },
+              $or: [{ _id: attendee._id }, { attended: true }],
+            })
+            .lean<any>()
+            .exec()
+        : [attendee],
+    ]);
+    if (!certificate?.elements?.length) {
+      throw new NotFoundException('El evento todavía no tiene certificado');
+    }
+
+    const memberProps = { ...(member?.properties || {}) };
+    delete memberProps.password;
+    // Sin cuenta y sin documento: se cargó para registrarse desde el correo.
+    // Hay miembros antiguos sin userId pero con documento: esos descargan como siempre.
+    const needsRegistration =
+      Boolean(member) && !member.userId && isMissingIdNumber(memberProps.idNumber);
+
+    const collator = new Intl.Collator('es', { numeric: true });
+    siblings.sort((a, b) =>
+      collator.compare(String(a.certificateKey ?? ''), String(b.certificateKey ?? '')) ||
+      String(a._id).localeCompare(String(b._id)),
+    );
+
+    return {
+      needsRegistration,
+      missingIdNumber: isMissingIdNumber(memberProps.idNumber),
+      member: member ? { _id: member._id, properties: memberProps } : null,
+      event,
+      certificate: {
+        _id: certificate._id,
+        elements: certificate.elements,
+        size: certificate.size,
+        fields: certificate.fields || [],
+      },
+      registration: needsRegistration
+        ? await this.registrationFields(event?.organizationId)
+        : null,
+      items: siblings.map((item) => ({
+        attendee: {
+          _id: item._id,
+          eventId: item.eventId,
+          memberId: item.memberId,
+          userId: item.userId,
+          attended: item.attended,
+          certificateKey: item.certificateKey ?? '',
+          typeAttendee: item.typeAttendee ?? '',
+          certificationHours: item.certificationHours ?? '',
+          properties: item.properties || {},
+          certificateDownloads: item.certificateDownloads ?? 0,
+        },
+        values: {
+          ...memberProps,
+          ...(item.properties || {}),
+          typeAttendee: item.typeAttendee ?? '',
+          certificationHours: item.certificationHours ?? '',
+          eventName: event?.name ?? '',
+        },
+      })),
+    };
+  }
+
+  // Opciones del formulario de registro según la definición de la organización
+  private async registrationFields(organizationId?: Types.ObjectId) {
+    if (!organizationId) return { specialties: [], consentLabel: '' };
+    const org = await this.eventModel.db
+      .collection('organizations')
+      .findOne({ _id: organizationId }, { projection: { propertiesDefinition: 1 } });
+    const fields: any[] = org?.propertiesDefinition || [];
+    const specialty = fields.find((f) => f.fieldName === 'specialty');
+    const consent = fields.find((f) => f.fieldName === 'dataTreatmentConsent');
+    return {
+      specialties: (specialty?.options || [])
+        .map((o: any) => (typeof o === 'string' ? o : o?.label ?? o?.value ?? ''))
+        .filter(Boolean),
+      consentLabel: consent?.label ?? '',
+    };
+  }
+
+  async getLegacyRenderGroup(eventOrCertificateId: string, userOrMemberId: string) {
+    const refId = this.toObjectId(eventOrCertificateId, 'eventId');
+    const personId = this.toObjectId(userOrMemberId, 'userId');
+    const certificate = await this.certificateModel.findById(refId).lean<any>().exec();
+    const eventId = certificate ? certificate.eventId : refId;
+
+    const attendee = await this.attendeeModel
+      .findOne({ eventId, attended: true, $or: [{ userId: personId }, { memberId: personId }] })
+      .lean<any>()
+      .exec();
+    if (!attendee) throw new NotFoundException('No se encontró el usuario en este evento');
+    return this.getRenderGroup(String(attendee._id));
+  }
+
   // Compatibilidad con los enlaces /certificate/:eventId|certificateId/:userId|memberId
   // que usa la app
   async getLegacyRenderData(eventOrCertificateId: string, userOrMemberId: string) {
@@ -860,7 +1202,7 @@ export class CertificateAdminService {
       this.eventModel.findById(attendee.eventId, { name: 1, startDate: 1, endDate: 1, organizationId: 1 }).lean<any>().exec(),
       this.findEventCertificate(attendee.eventId),
     ]);
-    if (!certificate) {
+    if (!certificate?.elements?.length) {
       throw new NotFoundException('El evento todavía no tiene certificado');
     }
 
@@ -869,6 +1211,9 @@ export class CertificateAdminService {
 
     return {
       missingIdNumber: isMissingIdNumber(memberProps.idNumber),
+      // Se cargó sin cuenta ni documento: debe registrarse en /descarga/:id
+      needsRegistration:
+        Boolean(member) && !member.userId && isMissingIdNumber(memberProps.idNumber),
       attendee: {
         _id: attendee._id,
         eventId: attendee.eventId,

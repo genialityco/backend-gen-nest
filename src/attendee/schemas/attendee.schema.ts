@@ -23,6 +23,9 @@ export const AttendeeSchema = new mongoose.Schema(
     certificateDownloads: {type: Number, required: false},
     // Atributos dinámicos definidos en el certificado del evento (ej. horas, rol)
     properties: { type: Object, required: false },
+    // Distingue varios certificados de la misma persona en un evento
+    // (ej. un certificado por trabajo presentado). Vacío = uno por persona.
+    certificateKey: { type: String, required: false },
     // Estado de envío del correo con el certificado adjunto.
     certificateEmail: { type: Object, required: false },
   },

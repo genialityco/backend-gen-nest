@@ -35,6 +35,13 @@ export class AttendeeRowDto {
   @IsOptional()
   @IsObject()
   readonly attributes?: Record<string, any>;
+
+  // Para dar varios certificados a la misma persona en un evento (ej. uno por
+  // trabajo). Sin clave hay un solo certificado por persona.
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  readonly certificateKey?: string;
 }
 
 export class BulkAttendeesDto {
@@ -43,6 +50,38 @@ export class BulkAttendeesDto {
   @ValidateNested({ each: true })
   @Type(() => AttendeeRowDto)
   readonly rows: AttendeeRowDto[];
+
+  // Si la persona no tiene cuenta ni documento, se crea el miembro sin cuenta
+  // y ella completa su registro desde la landing del correo
+  @IsOptional()
+  @IsBoolean()
+  readonly allowPendingRegistration?: boolean;
+}
+
+// Registro desde la landing del correo de quien llegó sin cuenta
+export class RegisterAttendeeDto {
+  @IsString()
+  @MaxLength(150)
+  readonly fullName: string;
+
+  @IsString()
+  @MaxLength(30)
+  readonly idNumber: string;
+
+  @IsString()
+  @MaxLength(30)
+  readonly phone: string;
+
+  @IsString()
+  @MaxLength(80)
+  readonly country: string;
+
+  @IsString()
+  @MaxLength(120)
+  readonly specialty: string;
+
+  @IsBoolean()
+  readonly dataTreatmentConsent: boolean;
 }
 
 export class UpdateAttendeeDataDto {

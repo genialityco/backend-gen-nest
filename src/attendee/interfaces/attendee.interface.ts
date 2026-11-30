@@ -9,6 +9,7 @@ export interface Attendee extends Document {
   typeAttendee?: string;
   certificateDownloads?: number;
   properties?: Record<string, any>;
+  certificateKey?: string;
   certificateEmail?: {
     status?: 'sent' | 'failed';
     sentAt?: Date;

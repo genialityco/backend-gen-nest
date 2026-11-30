@@ -17,7 +17,7 @@ import {
   sanitizeEmailSettings,
 } from './certificate-email.template';
 import { EmailService } from '../email/email.service';
-import { normalizeEmail } from './certificate-admin.utils';
+import { PLACEHOLDER_ID_NUMBERS, normalizeEmail } from './certificate-admin.utils';
 
 const EMAIL_REGEX = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 const RECIPIENT_PAGE_SIZE = 50;
@@ -81,10 +81,23 @@ export class CertificateEmailService {
     to: string,
     settings: CertificateEmailSettings,
     vars: Record<string, string>,
-    pdf: Buffer,
+    pdf: Buffer | null,
   ) {
     this.assertConfigured();
     const { subject, html, text } = renderEmail(settings, vars);
+    if (!pdf) {
+      // Sin adjunto: la persona descarga desde el enlace (varios certificados o
+      // registro pendiente)
+      await this.emailService.sendUniversalEmail({
+        to,
+        subject,
+        html,
+        text,
+        fromName: settings.fromName || undefined,
+        replyTo: settings.replyTo || undefined,
+      });
+      return;
+    }
     await this.emailService.sendPdfEmail({
       to,
       subject,
@@ -204,6 +217,7 @@ export class CertificateEmailService {
       eventName: eventName ?? '',
       email: 'maria.gomez@correo.com',
       link: `${settings.linkBaseUrl}/descarga/ejemplo`,
+      certificateCount: '1',
     };
   }
 
@@ -290,9 +304,11 @@ export class CertificateEmailService {
     return { to: email };
   }
 
+  // Un correo por persona: si tiene varios certificados en el evento (uno por
+  // trabajo) se envía uno solo, sin adjunto, y todos quedan como enviados.
   async sendToAttendee(
     attendeeId: string,
-    pdf: Buffer,
+    pdf: Buffer | null,
     mode: SendMode,
     memberId: string,
   ): Promise<SendResult> {
@@ -343,12 +359,42 @@ export class CertificateEmailService {
     const member = attendee.memberId
       ? await this.memberModel
           .findById(attendee.memberId, {
+            userId: 1,
             'properties.email': 1,
             'properties.fullName': 1,
+            'properties.idNumber': 1,
           })
           .lean<any>()
           .exec()
       : null;
+    // Solo se agrupan los certificados con clave (uno por trabajo); los eventos
+    // sin clave mantienen un correo por certificado
+    const siblingIds = attendee.certificateKey
+      ? (
+          await this.attendeeModel
+            .find(
+              {
+                eventId: attendee.eventId,
+                memberId: attendee.memberId,
+                attended: true,
+                certificateKey: { $nin: [null, ''] },
+                _id: { $ne: attendee._id },
+              },
+              { _id: 1 },
+            )
+            .lean()
+            .exec()
+        ).map(({ _id }) => _id)
+      : [];
+    // Quien se cargó para registrarse desde el correo (sin cuenta ni documento)
+    // no recibe el PDF: lo descarga en la landing después de registrarse
+    const idNumber = String(member?.properties?.idNumber ?? '').replace(/[.\s,-]/g, '').toUpperCase();
+    const mustCompleteData =
+      !member?.userId && (!idNumber || PLACEHOLDER_ID_NUMBERS.includes(idNumber));
+    const attachment = siblingIds.length || mustCompleteData ? null : pdf;
+    if (!attachment && !siblingIds.length && !mustCompleteData) {
+      return { status: 'skipped', reason: 'Falta el PDF del certificado' };
+    }
     const email = normalizeEmail(member?.properties?.email);
     if (!EMAIL_REGEX.test(email)) {
       return {
@@ -364,6 +410,7 @@ export class CertificateEmailService {
       eventName: event?.name ?? '',
       email,
       link: `${settings.linkBaseUrl}/descarga/${attendee._id}`,
+      certificateCount: String(siblingIds.length + 1),
     };
 
     this.assertConfigured();
@@ -395,7 +442,7 @@ export class CertificateEmailService {
 
     const claim = { _id: attendee._id, [lockField]: lockUntil };
     try {
-      await this.deliver(email, settings, vars, pdf);
+      await this.deliver(email, settings, vars, attachment);
     } catch (error: any) {
       const message = String(error?.message ?? 'Error al enviar').slice(0, 300);
       await this.attendeeModel
@@ -411,19 +458,30 @@ export class CertificateEmailService {
       return { status: 'failed', error: message };
     }
     const sentAt = new Date();
+    const sent = {
+      'certificateEmail.status': 'sent',
+      'certificateEmail.sentAt': sentAt,
+      // attachmentSentAt marca el envío como procesado aunque no lleve PDF
+      'certificateEmail.attachmentSentAt': sentAt,
+      'certificateEmail.withAttachment': Boolean(attachment),
+      'certificateEmail.to': email,
+      'certificateEmail.error': '',
+    };
     await this.attendeeModel
       .updateOne(claim, {
-        $set: {
-          'certificateEmail.status': 'sent',
-          'certificateEmail.sentAt': sentAt,
-          'certificateEmail.attachmentSentAt': sentAt,
-          'certificateEmail.to': email,
-          'certificateEmail.error': '',
-        },
+        $set: sent,
         $inc: { 'certificateEmail.count': 1 },
         $unset: { [lockField]: 1 },
       })
       .exec();
+    if (siblingIds.length) {
+      await this.attendeeModel
+        .updateMany(
+          { _id: { $in: siblingIds } },
+          { $set: { ...sent, 'certificateEmail.groupedWith': attendee._id } },
+        )
+        .exec();
+    }
     return { status: 'sent', to: email };
   }
 
@@ -443,19 +501,35 @@ export class CertificateEmailService {
       );
     }
     this.assertConfigured();
+    // Un destinatario por persona (el primer certificado de cada miembro)
     const attendees = await this.attendeeModel
-      .find(
+      .aggregate<{ _id: Types.ObjectId }>([
         {
-          eventId: evId,
-          attended: true,
-          ...(scope === 'pending' ? pendingAttachment : {}),
-          ...(after ? { _id: { $gt: this.toObjectId(after, 'after') } } : {}),
+          $match: {
+            eventId: evId,
+            attended: true,
+            ...(scope === 'pending' ? pendingAttachment : {}),
+          },
         },
-        { _id: 1 },
-      )
-      .sort({ _id: 1 })
-      .limit(RECIPIENT_PAGE_SIZE + 1)
-      .lean()
+        { $sort: { _id: 1 } },
+        // Los certificados con clave se agrupan por persona; los demás van uno a uno
+        {
+          $group: {
+            _id: {
+              $cond: [
+                { $gt: [{ $ifNull: ['$certificateKey', ''] }, ''] },
+                { $ifNull: ['$memberId', '$_id'] },
+                '$_id',
+              ],
+            },
+            first: { $first: '$_id' },
+          },
+        },
+        { $project: { _id: '$first' } },
+        ...(after ? [{ $match: { _id: { $gt: this.toObjectId(after, 'after') } } }] : []),
+        { $sort: { _id: 1 } },
+        { $limit: RECIPIENT_PAGE_SIZE + 1 },
+      ])
       .exec();
     const ids = attendees
       .slice(0, RECIPIENT_PAGE_SIZE)

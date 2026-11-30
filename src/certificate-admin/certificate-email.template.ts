@@ -79,6 +79,7 @@ export const EMAIL_VARIABLES = [
   { key: 'eventName', label: 'Nombre del evento' },
   { key: 'email', label: 'Correo' },
   { key: 'link', label: 'Enlace de descarga' },
+  { key: 'certificateCount', label: 'Número de certificados' },
 ];
 
 const BLOCK_TYPES = [
