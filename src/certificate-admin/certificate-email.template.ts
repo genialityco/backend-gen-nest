@@ -80,6 +80,8 @@ export const EMAIL_VARIABLES = [
   { key: 'email', label: 'Correo' },
   { key: 'link', label: 'Enlace de descarga' },
   { key: 'certificateCount', label: 'Número de certificados' },
+  { key: 'certificatesLabel', label: '"tu certificado" o "tus N certificados"' },
+  { key: 'instructions', label: 'Instrucciones de descarga (según la persona)' },
 ];
 
 const BLOCK_TYPES = [

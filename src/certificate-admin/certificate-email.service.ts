@@ -46,6 +46,42 @@ const titleCase = (value: string) =>
       (_, space, letter) => space + letter.toUpperCase(),
     );
 
+// Textos que cambian según la persona, para que una sola plantilla sirva con
+// uno o varios certificados, con o sin PDF adjunto y con registro pendiente
+export const certificateTexts = ({
+  count,
+  pendingRegistration,
+  missingIdNumber,
+  attached,
+}: {
+  count: number;
+  pendingRegistration: boolean;
+  missingIdNumber: boolean;
+  attached: boolean;
+}) => {
+  const many = count > 1;
+  const them = many ? 'descargarlos' : 'descargarlo';
+  let instructions: string;
+  if (pendingRegistration) {
+    instructions = `Para ${them}, haz clic en el botón y completa tus datos de registro en ACHO; tu correo ya quedó registrado. Con tu correo y tu número de identificación también podrás ${many ? 'verlos' : 'verlo'} en la app de ACHO.`;
+  } else if (missingIdNumber) {
+    instructions = `Haz clic en el botón para ${them}. Antes te pediremos tu número de identificación.`;
+  } else if (many) {
+    instructions =
+      'Haz clic en el botón para ver cada certificado y descargarlos uno por uno o todos en un solo PDF.';
+  } else if (attached) {
+    instructions =
+      'Adjunto a este correo encontrarás tu certificado en PDF. También puedes descargarlo desde el botón.';
+  } else {
+    instructions = 'Haz clic en el botón para descargarlo.';
+  }
+  return {
+    certificateCount: String(count),
+    certificatesLabel: many ? `tus ${count} certificados` : 'tu certificado',
+    instructions,
+  };
+};
+
 @Injectable()
 export class CertificateEmailService {
   constructor(
@@ -217,7 +253,12 @@ export class CertificateEmailService {
       eventName: eventName ?? '',
       email: 'maria.gomez@correo.com',
       link: `${settings.linkBaseUrl}/descarga/ejemplo`,
-      certificateCount: '1',
+      ...certificateTexts({
+        count: 1,
+        pendingRegistration: false,
+        missingIdNumber: false,
+        attached: true,
+      }),
     };
   }
 
@@ -410,7 +451,12 @@ export class CertificateEmailService {
       eventName: event?.name ?? '',
       email,
       link: `${settings.linkBaseUrl}/descarga/${attendee._id}`,
-      certificateCount: String(siblingIds.length + 1),
+      ...certificateTexts({
+        count: siblingIds.length + 1,
+        pendingRegistration: mustCompleteData,
+        missingIdNumber: !idNumber || PLACEHOLDER_ID_NUMBERS.includes(idNumber),
+        attached: Boolean(attachment),
+      }),
     };
 
     this.assertConfigured();
