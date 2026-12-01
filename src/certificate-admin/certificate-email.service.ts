@@ -14,6 +14,7 @@ import {
   defaultCertificateEmailBody,
   defaultEmailSettings,
   renderEmail,
+  renderTemplateSource,
   sanitizeEmailSettings,
 } from './certificate-email.template';
 import { EmailService } from '../email/email.service';
@@ -53,31 +54,39 @@ export const certificateTexts = ({
   pendingRegistration,
   missingIdNumber,
   attached,
+  formal = false,
 }: {
   count: number;
   pendingRegistration: boolean;
   missingIdNumber: boolean;
   attached: boolean;
+  formal?: boolean;
 }) => {
   const many = count > 1;
   const them = many ? 'descargarlos' : 'descargarlo';
+  const see = many ? 'verlos' : 'verlo';
   let instructions: string;
   if (pendingRegistration) {
-    instructions = `Para ${them}, haz clic en el botón y completa tus datos de registro en ACHO; tu correo ya quedó registrado. Con tu correo y tu número de identificación también podrás ${many ? 'verlos' : 'verlo'} en la app de ACHO.`;
+    instructions = formal
+      ? `Para ${them}, haga clic en el botón y complete sus datos de registro en ACHO; su correo ya quedó registrado. Con su correo y su número de identificación también podrá ${see} en la app de ACHO.`
+      : `Para ${them}, haz clic en el botón y completa tus datos de registro en ACHO; tu correo ya quedó registrado. Con tu correo y tu número de identificación también podrás ${see} en la app de ACHO.`;
   } else if (missingIdNumber) {
-    instructions = `Haz clic en el botón para ${them}. Antes te pediremos tu número de identificación.`;
+    instructions = formal
+      ? `Haga clic en el botón para ${them}. Antes le pediremos su número de identificación.`
+      : `Haz clic en el botón para ${them}. Antes te pediremos tu número de identificación.`;
   } else if (many) {
-    instructions =
-      'Haz clic en el botón para ver cada certificado y descargarlos uno por uno o todos en un solo PDF.';
+    instructions = `${formal ? 'Haga' : 'Haz'} clic en el botón para ver cada certificado y descargarlos uno por uno o todos en un solo PDF.`;
   } else if (attached) {
-    instructions =
-      'Adjunto a este correo encontrarás tu certificado en PDF. También puedes descargarlo desde el botón.';
+    instructions = formal
+      ? 'Adjunto a este correo encontrará su certificado en PDF. También puede descargarlo desde el botón.'
+      : 'Adjunto a este correo encontrarás tu certificado en PDF. También puedes descargarlo desde el botón.';
   } else {
-    instructions = 'Haz clic en el botón para descargarlo.';
+    instructions = `${formal ? 'Haga' : 'Haz'} clic en el botón para descargarlo.`;
   }
+  const your = formal ? (many ? 'sus' : 'su') : many ? 'tus' : 'tu';
   return {
     certificateCount: String(count),
-    certificatesLabel: many ? `tus ${count} certificados` : 'tu certificado',
+    certificatesLabel: many ? `${your} ${count} certificados` : `${your} certificado`,
     instructions,
   };
 };
@@ -243,7 +252,11 @@ export class CertificateEmailService {
     const settings = input
       ? sanitizeEmailSettings(input)
       : this.settingsOf(certificate);
-    return renderEmail(settings, this.sampleVars(settings, event.name));
+    return {
+      ...renderEmail(settings, this.sampleVars(settings, event.name)),
+      // Base para pasar al modo HTML
+      source: renderTemplateSource(settings),
+    };
   }
 
   private sampleVars(settings: CertificateEmailSettings, eventName: string) {
@@ -258,6 +271,7 @@ export class CertificateEmailService {
         pendingRegistration: false,
         missingIdNumber: false,
         attached: true,
+        formal: settings.formal,
       }),
     };
   }
@@ -312,7 +326,16 @@ export class CertificateEmailService {
   // Envíos
   // ---------------------------------------------------------------------------
 
-  async sendTest(eventId: string, to: string, pdf: Buffer, input?: any) {
+  // Prueba: con attendeeId usa los datos reales de esa persona (nombre,
+  // certificados, enlace y adjunto) pero envía solo al correo de prueba y no
+  // marca nada como enviado
+  async sendTest(
+    eventId: string,
+    to: string,
+    pdf: Buffer | null,
+    input?: any,
+    attendeeId?: string,
+  ) {
     const email = normalizeEmail(to);
     if (!EMAIL_REGEX.test(email))
       throw new BadRequestException('Correo de prueba inválido');
@@ -329,20 +352,117 @@ export class CertificateEmailService {
     const settings = input
       ? sanitizeEmailSettings(input)
       : this.settingsOf(certificate);
-    try {
-      await this.deliver(
-        email,
+    let vars: Record<string, string> = this.sampleVars(settings, event.name);
+    let attachment = pdf;
+    let recipient: string | undefined;
+    if (attendeeId) {
+      const attendee = await this.attendeeModel
+        .findById(this.toObjectId(attendeeId, 'attendeeId'))
+        .lean<any>()
+        .exec();
+      if (!attendee || String(attendee.eventId) !== String(evId)) {
+        throw new NotFoundException('No se encontró el asistente en este evento');
+      }
+      const message = await this.attendeeMessage(
+        attendee,
         settings,
-        this.sampleVars(settings, event.name),
+        event.name,
         pdf,
       );
+      if ('skip' in message) throw new BadRequestException(message.skip);
+      vars = message.vars;
+      attachment = message.attachment;
+      recipient = message.email;
+    } else if (!pdf) {
+      throw new BadRequestException('Falta el PDF de ejemplo');
+    }
+    try {
+      await this.deliver(email, settings, vars, attachment);
     } catch (error: any) {
       if (error instanceof BadRequestException) throw error;
       throw new BadRequestException(
         `No se pudo enviar: ${error?.message ?? 'error al enviar'}`,
       );
     }
-    return { to: email };
+    return { to: email, recipient, attached: Boolean(attachment) };
+  }
+
+  // Datos del correo de una persona: certificados agrupados, adjunto y textos
+  private async attendeeMessage(
+    attendee: any,
+    settings: CertificateEmailSettings,
+    eventName: string,
+    pdf: Buffer | null,
+  ): Promise<
+    | { skip: string }
+    | {
+        email: string;
+        vars: Record<string, string>;
+        attachment: Buffer | null;
+        siblingIds: Types.ObjectId[];
+      }
+  > {
+    const member = attendee.memberId
+      ? await this.memberModel
+          .findById(attendee.memberId, {
+            userId: 1,
+            'properties.email': 1,
+            'properties.fullName': 1,
+            'properties.idNumber': 1,
+          })
+          .lean<any>()
+          .exec()
+      : null;
+    // Solo se agrupan los certificados con clave (uno por trabajo); los eventos
+    // sin clave mantienen un correo por certificado
+    const siblingIds = attendee.certificateKey
+      ? (
+          await this.attendeeModel
+            .find(
+              {
+                eventId: attendee.eventId,
+                memberId: attendee.memberId,
+                attended: true,
+                certificateKey: { $nin: [null, ''] },
+                _id: { $ne: attendee._id },
+              },
+              { _id: 1 },
+            )
+            .lean()
+            .exec()
+        ).map(({ _id }) => _id)
+      : [];
+    // Quien se cargó para registrarse desde el correo (sin cuenta ni documento)
+    // no recibe el PDF: lo descarga en la landing después de registrarse
+    const idNumber = String(member?.properties?.idNumber ?? '').replace(/[.\s,-]/g, '').toUpperCase();
+    const mustCompleteData =
+      !member?.userId && (!idNumber || PLACEHOLDER_ID_NUMBERS.includes(idNumber));
+    const attachment = siblingIds.length || mustCompleteData ? null : pdf;
+    if (!attachment && !siblingIds.length && !mustCompleteData) {
+      return { skip: 'Falta el PDF del certificado' };
+    }
+    const email = normalizeEmail(member?.properties?.email);
+    if (!EMAIL_REGEX.test(email)) {
+      return { skip: 'El miembro no tiene un correo válido' };
+    }
+
+    const fullName = titleCase(member?.properties?.fullName ?? '');
+    const vars = {
+      fullName,
+      firstName: fullName.split(' ')[0] ?? '',
+      eventName: eventName ?? '',
+      email,
+      link: `${settings.linkBaseUrl}/descarga/${attendee._id}`,
+      ...certificateTexts({
+        count: siblingIds.length + 1,
+        pendingRegistration: mustCompleteData,
+        missingIdNumber: !idNumber || PLACEHOLDER_ID_NUMBERS.includes(idNumber),
+        attached: Boolean(attachment),
+        formal: settings.formal,
+      }),
+    };
+
+    return { email, vars, attachment, siblingIds: siblingIds as Types.ObjectId[] };
   }
 
   // Un correo por persona: si tiene varios certificados en el evento (uno por
@@ -397,67 +517,14 @@ export class CertificateEmailService {
       };
     }
 
-    const member = attendee.memberId
-      ? await this.memberModel
-          .findById(attendee.memberId, {
-            userId: 1,
-            'properties.email': 1,
-            'properties.fullName': 1,
-            'properties.idNumber': 1,
-          })
-          .lean<any>()
-          .exec()
-      : null;
-    // Solo se agrupan los certificados con clave (uno por trabajo); los eventos
-    // sin clave mantienen un correo por certificado
-    const siblingIds = attendee.certificateKey
-      ? (
-          await this.attendeeModel
-            .find(
-              {
-                eventId: attendee.eventId,
-                memberId: attendee.memberId,
-                attended: true,
-                certificateKey: { $nin: [null, ''] },
-                _id: { $ne: attendee._id },
-              },
-              { _id: 1 },
-            )
-            .lean()
-            .exec()
-        ).map(({ _id }) => _id)
-      : [];
-    // Quien se cargó para registrarse desde el correo (sin cuenta ni documento)
-    // no recibe el PDF: lo descarga en la landing después de registrarse
-    const idNumber = String(member?.properties?.idNumber ?? '').replace(/[.\s,-]/g, '').toUpperCase();
-    const mustCompleteData =
-      !member?.userId && (!idNumber || PLACEHOLDER_ID_NUMBERS.includes(idNumber));
-    const attachment = siblingIds.length || mustCompleteData ? null : pdf;
-    if (!attachment && !siblingIds.length && !mustCompleteData) {
-      return { status: 'skipped', reason: 'Falta el PDF del certificado' };
-    }
-    const email = normalizeEmail(member?.properties?.email);
-    if (!EMAIL_REGEX.test(email)) {
-      return {
-        status: 'skipped',
-        reason: 'El miembro no tiene un correo válido',
-      };
-    }
-
-    const fullName = titleCase(member?.properties?.fullName ?? '');
-    const vars = {
-      fullName,
-      firstName: fullName.split(' ')[0] ?? '',
-      eventName: event?.name ?? '',
-      email,
-      link: `${settings.linkBaseUrl}/descarga/${attendee._id}`,
-      ...certificateTexts({
-        count: siblingIds.length + 1,
-        pendingRegistration: mustCompleteData,
-        missingIdNumber: !idNumber || PLACEHOLDER_ID_NUMBERS.includes(idNumber),
-        attached: Boolean(attachment),
-      }),
-    };
+    const message = await this.attendeeMessage(
+      attendee,
+      settings,
+      event?.name ?? '',
+      pdf,
+    );
+    if ('skip' in message) return { status: 'skipped', reason: message.skip };
+    const { email, vars, attachment, siblingIds } = message;
 
     this.assertConfigured();
     const now = new Date();

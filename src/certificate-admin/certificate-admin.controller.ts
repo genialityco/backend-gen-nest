@@ -166,7 +166,8 @@ export class CertificateAdminController {
     @Body(new ValidationPipe()) body: TestEmailUploadDto,
     @UploadedFile() file?: Express.Multer.File,
   ): Promise<ResponseDto<any>> {
-    const pdf = certificatePdf(file);
+    // Con asistente el PDF es opcional (varios certificados o registro pendiente)
+    const pdf = file || !body.attendeeId ? certificatePdf(file) : null;
     let settings: unknown;
     if (body.settings) {
       try {
@@ -175,7 +176,7 @@ export class CertificateAdminController {
         throw new BadRequestException('La configuración del correo no es válida');
       }
     }
-    const result = await this.emailService.sendTest(eventId, body.to, pdf, settings);
+    const result = await this.emailService.sendTest(eventId, body.to, pdf, settings, body.attendeeId);
     return new ResponseDto('success', 'Correo de prueba enviado', result);
   }
 

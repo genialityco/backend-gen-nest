@@ -15,6 +15,8 @@ type CertificateBlock = {
   closing: string;
   signature: string;
   headerColor: string;
+  // Imagen opcional que reemplaza la franja de color del encabezado
+  headerImage?: string;
 };
 
 export type EmailBlock =
@@ -60,6 +62,8 @@ export interface CertificateEmailSettings {
   enabled: boolean;
   // Enviar automáticamente al crear el certificado (inscribir al asistente)
   autoSend: boolean;
+  // Trato de usted en el saludo y en las variables que arma el backend
+  formal: boolean;
   subject: string;
   preheader: string;
   fromName: string;
@@ -70,6 +74,10 @@ export interface CertificateEmailSettings {
   blocks: EmailBlock[];
   // Origen de la landing de descarga (ej. https://gen-certificados.netlify.app)
   linkBaseUrl: string;
+  // 'html': el correo completo es `html` (con variables) y se ignoran los bloques
+  mode: 'blocks' | 'html';
+  html: string;
+  plainText: string;
 }
 
 export const EMAIL_VARIABLES = [
@@ -80,7 +88,7 @@ export const EMAIL_VARIABLES = [
   { key: 'email', label: 'Correo' },
   { key: 'link', label: 'Enlace de descarga' },
   { key: 'certificateCount', label: 'Número de certificados' },
-  { key: 'certificatesLabel', label: '"tu certificado" o "tus N certificados"' },
+  { key: 'certificatesLabel', label: '"tu certificado" o "tus N certificados" (con usted: "su"/"sus")' },
   { key: 'instructions', label: 'Instrucciones de descarga (según la persona)' },
 ];
 
@@ -96,6 +104,7 @@ const BLOCK_TYPES = [
 ];
 const ALIGNS: EmailAlign[] = ['left', 'center', 'right'];
 const MAX_BLOCKS = 40;
+const MAX_HTML = 200000;
 
 export const DEFAULT_LINK_BASE_URL =
   process.env.CERTIFICATES_APP_URL || 'https://gen-certificados.netlify.app';
@@ -129,11 +138,15 @@ export const defaultCertificateEmailBody = (): Pick<
 export const defaultEmailSettings = (): CertificateEmailSettings => ({
   enabled: false,
   autoSend: true,
+  formal: false,
   subject: 'Tu certificado de {{eventName}} está listo',
   fromName: '',
   replyTo: '',
   fontFamily: 'Arial, Helvetica, sans-serif',
   linkBaseUrl: DEFAULT_LINK_BASE_URL,
+  mode: 'blocks',
+  html: '',
+  plainText: '',
   ...defaultCertificateEmailBody(),
 });
 
@@ -184,6 +197,9 @@ export function sanitizeEmailSettings(input: any): CertificateEmailSettings {
               b.headerColor,
               defaultCertificateBlock.headerColor,
             ),
+            ...(httpUrl(b.headerImage) && {
+              headerImage: httpUrl(b.headerImage),
+            }),
           };
         case 'heading':
           return {
@@ -245,6 +261,7 @@ export function sanitizeEmailSettings(input: any): CertificateEmailSettings {
   return {
     enabled: Boolean(raw.enabled ?? base.enabled),
     autoSend: Boolean(raw.autoSend ?? base.autoSend),
+    formal: Boolean(raw.formal ?? base.formal),
     subject: str(raw.subject ?? base.subject, 300).trim() || base.subject,
     preheader: str(raw.preheader ?? base.preheader, 300),
     fromName: str(raw.fromName ?? '', 120)
@@ -264,6 +281,9 @@ export function sanitizeEmailSettings(input: any): CertificateEmailSettings {
     linkBaseUrl:
       httpUrl(raw.linkBaseUrl).replace(/\/+$/, '') || base.linkBaseUrl,
     blocks,
+    mode: raw.mode === 'html' ? 'html' : 'blocks',
+    html: str(raw.html, MAX_HTML),
+    plainText: str(raw.plainText, 20000),
   };
 }
 
@@ -314,11 +334,19 @@ function renderCertificateCard(
     .map((paragraph) => `<p style="margin:0 0 14px;">${paragraph}</p>`);
   if (footer) paragraphs.push(`<p style="margin:22px 0 0;">${footer}</p>`);
 
+  const headerText = `${label ? `<div style="margin-bottom:6px;color:#d9deee;font-size:13px;letter-spacing:.5px;">${label}</div>` : ''}
+${title ? `<h1 style="margin:0;font-size:19px;line-height:1.3;font-weight:700;">${title}</h1>` : ''}`;
+  // Con imagen: el banner va arriba a todo el ancho y el título (si hay)
+  // queda en una franja de color debajo
+  const header = block.headerImage
+    ? `<tr><td style="padding:0;border-radius:8px 8px 0 0;font-size:0;line-height:0;"><img src="${escapeHtml(block.headerImage)}" alt="${title.replace(/<[^>]*>/g, '')}" width="536" style="display:block;width:100%;max-width:100%;height:auto;border:0;border-radius:8px 8px 0 0;"></td></tr>
+${label || title ? `<tr><td bgcolor="${block.headerColor}" style="padding:18px 30px 20px;color:#ffffff;">\n${headerText}\n</td></tr>` : ''}`
+    : `<tr><td bgcolor="${block.headerColor}" style="border-radius:8px 8px 0 0;padding:24px 30px 28px;color:#ffffff;">
+${headerText}
+</td></tr>`;
+
   return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:separate;">
-<tr><td bgcolor="${block.headerColor}" style="border-radius:8px 8px 0 0;padding:24px 30px 28px;color:#ffffff;">
-${label ? `<div style="margin-bottom:6px;color:#d9deee;font-size:13px;letter-spacing:.5px;">${label}</div>` : ''}
-${title ? `<h1 style="margin:0;font-size:19px;line-height:1.3;font-weight:700;">${title}</h1>` : ''}
-</td></tr>
+${header}
 <tr><td bgcolor="#ffffff" style="border-radius:0 0 8px 8px;padding:28px 30px 24px;color:#303643;font-size:14px;line-height:1.6;">
 ${paragraphs.join('\n')}
 </td></tr>
@@ -371,15 +399,61 @@ const textToHtml = (
   );
 };
 
+// Texto plano aproximado a partir del HTML (modo HTML sin versión de texto)
+const htmlToText = (html: string) =>
+  html
+    .replace(/<(style|script|title)[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<div[^>]*display:\s*none[^>]*>[\s\S]*?<\/div>/gi, '')
+    .replace(/<a [^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, '$2: $1')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|tr|li)>/gi, '\n\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s*\n\s*\n\s*/g, '\n\n')
+    .trim();
+
+// HTML de los bloques con las variables sin reemplazar, para pasar al modo HTML
+export function renderTemplateSource(settings: CertificateEmailSettings) {
+  const placeholders = Object.fromEntries(
+    [...EMAIL_VARIABLES.map((v) => v.key), 'greeting'].map((key) => [
+      key,
+      `{{${key}}}`,
+    ]),
+  );
+  return renderEmail({ ...settings, mode: 'blocks' }, placeholders).html;
+}
+
 export function renderEmail(
   settings: CertificateEmailSettings,
   values: Record<string, string>,
 ): { subject: string; html: string; text: string } {
   const firstName = values.firstName?.trim();
   const vars: Record<string, string> = {
+    greeting: settings.formal
+      ? firstName
+        ? `Estimado(a) ${firstName}:`
+        : 'Estimado(a):'
+      : firstName
+        ? `Hola, ${firstName}:`
+        : 'Hola:',
     ...values,
-    greeting: firstName ? `Hola, ${firstName}:` : 'Hola:',
   };
+  const subject = fill(settings.subject, vars, false).replace(/[\r\n]+/g, ' ');
+
+  if (settings.mode === 'html') {
+    const html = fill(settings.html, vars, true);
+    const text = settings.plainText.trim()
+      ? fill(settings.plainText, vars, false)
+      : htmlToText(html);
+    return { subject, html, text };
+  }
+
   const font = settings.fontFamily;
   const accent =
     (
@@ -423,7 +497,6 @@ export function renderEmail(
     })
     .join('\n');
 
-  const subject = fill(settings.subject, vars, false).replace(/[\r\n]+/g, ' ');
   const preheader = escapeHtml(fill(settings.preheader, vars, false));
 
   const html = `<!doctype html>

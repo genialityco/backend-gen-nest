@@ -146,6 +146,11 @@ export class TestEmailUploadDto {
   @IsString()
   readonly to: string;
 
+  // Asistente cuyos datos se usan en la prueba
+  @IsOptional()
+  @IsMongoId()
+  readonly attendeeId?: string;
+
   @IsOptional()
   @IsString()
   readonly settings?: string;
