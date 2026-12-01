@@ -1159,9 +1159,17 @@ export class CertificateAdminService {
     const specialty = fields.find((f) => f.fieldName === 'specialty');
     const consent = fields.find((f) => f.fieldName === 'dataTreatmentConsent');
     return {
-      specialties: (specialty?.options || [])
-        .map((o: any) => (typeof o === 'string' ? o : o?.label ?? o?.value ?? ''))
-        .filter(Boolean),
+      // Sin repetidos: la organización tiene opciones duplicadas (ej. "Patología")
+      // y el Select de la landing falla con valores repetidos
+      specialties: [
+        ...new Set<string>(
+          (specialty?.options || [])
+            .map((o: any) =>
+              String(typeof o === 'string' ? o : o?.label ?? o?.value ?? '').trim(),
+            )
+            .filter(Boolean),
+        ),
+      ],
       consentLabel: consent?.label ?? '',
     };
   }
