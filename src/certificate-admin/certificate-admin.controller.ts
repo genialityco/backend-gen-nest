@@ -32,7 +32,8 @@ import {
 
 const CertificatePdfUpload = FileInterceptor('certificate', {
   storage: memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 2 },
+  // Campos: to, settings y attendeeId (prueba) o memberId y mode (envío real)
+  limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 4 },
 });
 
 function certificatePdf(file?: Express.Multer.File): Buffer {
