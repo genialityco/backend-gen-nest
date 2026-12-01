@@ -72,7 +72,8 @@ export const certificateTexts = ({
     instructions = formal
       ? `Para ${them}, haga clic en el botón y complete sus datos de registro en ACHO; su correo ya quedó registrado. Con su correo y su número de identificación también podrá ${see} en la app de ACHO.`
       : `Para ${them}, haz clic en el botón y completa tus datos de registro en ACHO; tu correo ya quedó registrado. Con tu correo y tu número de identificación también podrás ${see} en la app de ACHO.`;
-  } else if (missingIdNumber) {
+  } else if (missingIdNumber && !attached) {
+    // Con el PDF adjunto no hace falta pedir el documento: va el texto del adjunto
     instructions = formal
       ? `Haga clic en el botón para ${them}. Antes le pediremos su número de identificación.`
       : `Haz clic en el botón para ${them}. Antes te pediremos tu número de identificación.`;

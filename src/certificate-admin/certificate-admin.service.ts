@@ -922,6 +922,8 @@ export class CertificateAdminService {
       accountCreated: false,
       loginEmail: maskEmail(ownerProps.email),
       mergedAttendeeId: String(targetId),
+      // Muchos miembros antiguos tienen documento pero no cuenta en la app
+      hasAccount: Boolean(ownerUserId),
     };
   }
 
