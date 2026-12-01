@@ -276,51 +276,67 @@ export class CertificateEmailService {
     };
   }
 
+  // Cuenta correos (personas), no certificados: los certificados con clave se
+  // agrupan por miembro igual que en getEventRecipients
   private async getStats(eventId: Types.ObjectId) {
+    const sentFlag = {
+      $cond: [
+        {
+          $and: [
+            { $eq: ['$certificateEmail.status', 'sent'] },
+            {
+              $ne: [{ $ifNull: ['$certificateEmail.attachmentSentAt', null] }, null],
+            },
+          ],
+        },
+        1,
+        0,
+      ],
+    };
     const [result] = await this.attendeeModel
       .aggregate([
         { $match: { eventId, attended: true } },
         {
           $group: {
-            _id: null,
-            total: { $sum: 1 },
-            sent: {
-              $sum: {
-                $cond: [
-                  {
-                    $and: [
-                      { $eq: ['$certificateEmail.status', 'sent'] },
-                      {
-                        $ne: [
-                          {
-                            $ifNull: [
-                              '$certificateEmail.attachmentSentAt',
-                              null,
-                            ],
-                          },
-                          null,
-                        ],
-                      },
-                    ],
-                  },
-                  1,
-                  0,
-                ],
-              },
+            _id: {
+              $cond: [
+                { $gt: [{ $ifNull: ['$certificateKey', ''] }, ''] },
+                { $ifNull: ['$memberId', '$_id'] },
+                '$_id',
+              ],
             },
+            certificates: { $sum: 1 },
+            // La persona cuenta como enviada si todos sus certificados lo están
+            sent: { $min: sentFlag },
             failed: {
-              $sum: {
+              $max: {
                 $cond: [{ $eq: ['$certificateEmail.status', 'failed'] }, 1, 0],
               },
             },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: 1 },
+            certificates: { $sum: '$certificates' },
+            sent: { $sum: '$sent' },
+            failed: { $sum: { $cond: [{ $eq: ['$sent', 1] }, 0, '$failed'] } },
           },
         },
       ])
       .exec();
     const total = result?.total ?? 0;
     const sent = result?.sent ?? 0;
-    return { total, sent, failed: result?.failed ?? 0, pending: total - sent };
+    return {
+      total,
+      sent,
+      failed: result?.failed ?? 0,
+      pending: total - sent,
+      certificates: result?.certificates ?? 0,
+    };
   }
+
 
   // ---------------------------------------------------------------------------
   // Envíos
@@ -446,7 +462,11 @@ export class CertificateEmailService {
       return { skip: 'El miembro no tiene un correo válido' };
     }
 
-    const fullName = titleCase(member?.properties?.fullName ?? '');
+    // Sin "Dr./Dra." al inicio: la plantilla decide el tratamiento (ej. "Dr(a).")
+    const fullName = titleCase(member?.properties?.fullName ?? '').replace(
+      /^(dra?|doctora?)\.?\s+/i,
+      '',
+    );
     const vars = {
       fullName,
       firstName: fullName.split(' ')[0] ?? '',
