@@ -36,9 +36,9 @@ export class EmailService {
       .replace(/\s+/g, '');
   }
 
-  /** Regex sencilla y suficiente para SES (sin espacios) */
+  /** Regex sencilla y suficiente para SES (sin espacios ni tildes/ñ, que SES rechaza) */
   private isValidEmail(email: string): boolean {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+    return /^[!-?A-~]+@[!-?A-~]+\.[!-?A-~]+$/.test(email);
   }
 
   /** Limpia, valida y deduplica un conjunto de correos */
@@ -71,7 +71,9 @@ export class EmailService {
   private buildSource(fromEmail: string, fromName: string): string {
     const cleanFrom = this.cleanEmail(fromEmail);
     if (!this.isValidEmail(cleanFrom)) {
-      throw new BadRequestException(`FROM inválido: ${fromEmail}`);
+      throw new BadRequestException(
+        `Remitente inválido (AWS_SES_EMAIL_FROM): ${fromEmail}. No puede tener espacios, tildes ni ñ`,
+      );
     }
     // SES recomienda "Nombre" <email>
     const name = fromName || this.fromName;
@@ -124,7 +126,11 @@ export class EmailService {
     replyTo?: string;
   }) {
     const from = this.cleanEmail(this.from);
-    if (!this.isValidEmail(from)) throw new BadRequestException('Remitente inválido');
+    if (!this.isValidEmail(from)) {
+      throw new BadRequestException(
+        `Remitente inválido (AWS_SES_EMAIL_FROM): ${this.from}. No puede tener espacios, tildes ni ñ`,
+      );
+    }
     const [to] = this.prepareAddressList(body.to);
     const [replyTo] = this.prepareAddressList(body.replyTo, 'replyTo');
     const message = pdfAttachmentMessage({

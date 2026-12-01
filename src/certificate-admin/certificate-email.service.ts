@@ -21,6 +21,8 @@ import { EmailService } from '../email/email.service';
 import { PLACEHOLDER_ID_NUMBERS, normalizeEmail } from './certificate-admin.utils';
 
 const EMAIL_REGEX = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+// SES rechaza direcciones con tildes o ñ ("Local address contains control or whitespace")
+const NON_ASCII = /[^\x20-\x7E]/;
 const RECIPIENT_PAGE_SIZE = 50;
 const SEND_LOCK_MS = 10 * 60 * 1000;
 const pendingAttachment = {
@@ -353,6 +355,10 @@ export class CertificateEmailService {
     attendeeId?: string,
   ) {
     const email = normalizeEmail(to);
+    if (NON_ASCII.test(email))
+      throw new BadRequestException(
+        `El correo de prueba ${email} tiene tildes, ñ u otros caracteres que el servicio de correo no acepta`,
+      );
     if (!EMAIL_REGEX.test(email))
       throw new BadRequestException('Correo de prueba inválido');
     const evId = this.toObjectId(eventId, 'eventId');
@@ -458,6 +464,11 @@ export class CertificateEmailService {
       return { skip: 'Falta el PDF del certificado' };
     }
     const email = normalizeEmail(member?.properties?.email);
+    if (NON_ASCII.test(email)) {
+      return {
+        skip: `El correo ${email} tiene tildes o ñ; corrígelo en los datos del miembro`,
+      };
+    }
     if (!EMAIL_REGEX.test(email)) {
       return { skip: 'El miembro no tiene un correo válido' };
     }
