@@ -167,8 +167,8 @@ export class CertificateAdminController {
     @Body(new ValidationPipe()) body: TestEmailUploadDto,
     @UploadedFile() file?: Express.Multer.File,
   ): Promise<ResponseDto<any>> {
-    // Con asistente el PDF es opcional (varios certificados o registro pendiente)
-    const pdf = file || !body.attendeeId ? certificatePdf(file) : null;
+    // El PDF es opcional: el servicio lo exige solo si el correo lo adjunta
+    const pdf = file ? certificatePdf(file) : null;
     let settings: unknown;
     if (body.settings) {
       try {

@@ -273,7 +273,7 @@ export class CertificateEmailService {
         count: 1,
         pendingRegistration: false,
         missingIdNumber: false,
-        attached: true,
+        attached: settings.attachPdf,
         formal: settings.formal,
       }),
     };
@@ -396,6 +396,8 @@ export class CertificateEmailService {
       vars = message.vars;
       attachment = message.attachment;
       recipient = message.email;
+    } else if (!settings.attachPdf) {
+      attachment = null;
     } else if (!pdf) {
       throw new BadRequestException('Falta el PDF de ejemplo');
     }
@@ -460,8 +462,10 @@ export class CertificateEmailService {
     const idNumber = String(member?.properties?.idNumber ?? '').replace(/[.\s,-]/g, '').toUpperCase();
     const mustCompleteData =
       !member?.userId && (!idNumber || PLACEHOLDER_ID_NUMBERS.includes(idNumber));
-    const attachment = siblingIds.length || mustCompleteData ? null : pdf;
-    if (!attachment && !siblingIds.length && !mustCompleteData) {
+    // Sin attachPdf el correo lleva solo el enlace de descarga
+    const wantsPdf = settings.attachPdf && !siblingIds.length && !mustCompleteData;
+    const attachment = wantsPdf ? pdf : null;
+    if (wantsPdf && !attachment) {
       return { skip: 'Falta el PDF del certificado' };
     }
     const email = normalizeEmail(member?.properties?.email);

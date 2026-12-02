@@ -64,6 +64,9 @@ export interface CertificateEmailSettings {
   autoSend: boolean;
   // Trato de usted en el saludo y en las variables que arma el backend
   formal: boolean;
+  // Adjuntar el PDF cuando la persona tiene un solo certificado; si no, solo
+  // va el enlace de descarga
+  attachPdf: boolean;
   subject: string;
   preheader: string;
   fromName: string;
@@ -139,6 +142,7 @@ export const defaultEmailSettings = (): CertificateEmailSettings => ({
   enabled: false,
   autoSend: true,
   formal: false,
+  attachPdf: false,
   subject: 'Tu certificado de {{eventName}} está listo',
   fromName: '',
   replyTo: '',
@@ -262,6 +266,7 @@ export function sanitizeEmailSettings(input: any): CertificateEmailSettings {
     enabled: Boolean(raw.enabled ?? base.enabled),
     autoSend: Boolean(raw.autoSend ?? base.autoSend),
     formal: Boolean(raw.formal ?? base.formal),
+    attachPdf: Boolean(raw.attachPdf ?? base.attachPdf),
     subject: str(raw.subject ?? base.subject, 300).trim() || base.subject,
     preheader: str(raw.preheader ?? base.preheader, 300),
     fromName: str(raw.fromName ?? '', 120)
