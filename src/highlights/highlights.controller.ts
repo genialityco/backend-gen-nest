@@ -17,11 +17,36 @@ import { Highlight } from './interfaces/highlight.interface';
 import { ResponseDto } from 'src/common/response.dto';
 import { PaginationDto } from 'src/common/dto/pagination.dto';
 import { EventExistsDto } from './schemas/highlight.schema';
+import {
+  HighlightTranscriptionService,
+  HighlightTranscriptionState,
+} from './transcription/highlight-transcription.service';
 
 
 @Controller('highlights')
 export class HighlightsController {
-  constructor(private readonly highlightsService: HighlightsService) {}
+  constructor(
+    private readonly highlightsService: HighlightsService,
+    private readonly transcriptionService: HighlightTranscriptionService,
+  ) {}
+
+  // Envía el video de la memoria a AssemblyAI. El resultado se guarda en
+  // `transcription` (WEBVTT) cuando termina; consultar con el GET de abajo.
+  @Post(':id/transcription')
+  async generateTranscription(
+    @Param('id') id: string,
+  ): Promise<ResponseDto<HighlightTranscriptionState>> {
+    const state = await this.transcriptionService.start(id);
+    return new ResponseDto('success', 'Transcripción en proceso', state);
+  }
+
+  @Get(':id/transcription')
+  async getTranscriptionStatus(
+    @Param('id') id: string,
+  ): Promise<ResponseDto<HighlightTranscriptionState>> {
+    const state = await this.transcriptionService.getStatus(id);
+    return new ResponseDto('success', 'Estado de la transcripción', state);
+  }
 
   @Get('search')
   async findWithFilters(

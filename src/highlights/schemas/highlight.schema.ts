@@ -9,7 +9,18 @@ export const HighlightSchema = new Schema(
     description: { type: String, required: true },
     imageUrl: { type: String, required: true },
     vimeoUrl: { type: String, required: true },
-    transcription: { type: String, required: true},
+    // Opcional: al crear una memoria con transcripción automática queda
+    // vacía hasta que AssemblyAI termina (ver HighlightTranscriptionService).
+    transcription: { type: String, required: false, default: '' },
+    transcriptionJobId: { type: String, required: false, default: null },
+    transcriptionStatus: {
+      type: String,
+      enum: ['queued', 'processing', 'completed', 'error', null],
+      required: false,
+      default: null,
+    },
+    transcriptionError: { type: String, required: false, default: null },
+    transcriptionRequestedAt: { type: Date, required: false, default: null },
     providerUrls: {
       type: [
         {

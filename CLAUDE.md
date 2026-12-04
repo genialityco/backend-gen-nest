@@ -46,6 +46,11 @@ AWS_REGION=
 AWS_SES_EMAIL_FROM=
 AWS_SES_EMAIL_FROM_NAME=
 CERTIFICATES_APP_URL=
+# Transcripción automática de memorias (src/highlights/transcription, copiado de geniality-renewed-backend)
+ASSEMBLYAI_API_KEY=
+VIMEO_ACCESS_TOKEN=            # token con scope "Video Files" de la cuenta dueña de los videos
+VIMEO_ACCESS_TOKENS=           # opcional: JSON {"<organizationId>": "<token>"}, tiene prioridad
+BUNNY_PULL_ZONE_HOSTNAMES=     # opcional: JSON {"<libraryId>": "<host>.b-cdn.net"}; si falta se descubre del embed público
 ```
 
 ## Architecture
@@ -94,6 +99,10 @@ When calling a service's search method, pass `PaginationDto` — all filter pars
 `src/notifications/notifications.service.ts` sends to the Expo Push API (`https://exp.host/--/api/v2/push/send`) in batches of 100. A `@Cron(EVERY_MINUTE)` job polls for `NotificationTemplate` documents where `scheduledAt <= now && isSent === false` and fires them automatically.
 
 To trigger a template manually: `POST /notifications/send-from-template/:templateId` (the CMS uses this via the data provider's special `update` override).
+
+### Highlight transcription
+
+`POST /highlights/:id/transcription` resolves the highlight's video (first the `vimeoUrl` field, which may hold a Vimeo or a Bunny URL, then `providerUrls`, falling through on failure) to a downloadable file and submits it to AssemblyAI. Vimeo needs an API token; Bunny needs no key: the `*.b-cdn.net` host is read from the public embed page and the public `play_<res>.mp4` (MP4 fallback) is used; `GET /highlights/:id/transcription` returns the status (and refreshes it from AssemblyAI if pending). Job state lives on the document (`transcriptionJobId`, `transcriptionStatus`, `transcriptionError`), and a `@Cron(EVERY_MINUTE)` in `HighlightTranscriptionService` finalizes pending jobs, writing `transcription` as WEBVTT with one text line per cue (the mobile app reads the timestamp from the line right before each match).
 
 ### Firebase Admin
 

@@ -27,9 +27,11 @@ export class CreateHighlightDto {
   @IsNotEmpty()
   readonly vimeoUrl: string;
 
+  // Opcional: puede generarse automáticamente con
+  // POST /highlights/:id/transcription después de crear la memoria.
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  readonly transcription: string;
+  readonly transcription?: string;
 
   @IsOptional()
   @IsArray()
